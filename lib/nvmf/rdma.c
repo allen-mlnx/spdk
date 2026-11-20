@@ -4878,6 +4878,151 @@ nvmf_rdma_log_wc_status(struct spdk_nvmf_rdma_qpair *rqpair, struct ibv_wc *wc)
 	}
 }
 
+static const char *
+nvmf_rdma_request_state_name(uint8_t state)
+{
+	static const char *names[] = {
+		[RDMA_REQUEST_STATE_FREE] = "FREE",
+		[RDMA_REQUEST_STATE_NEW] = "NEW",
+		[RDMA_REQUEST_STATE_NEED_DATA_WR] = "NEED_DATA_WR",
+		[RDMA_REQUEST_STATE_NEED_BUFFER] = "NEED_BUFFER",
+		[RDMA_REQUEST_STATE_HAVE_BUFFER] = "HAVE_BUFFER",
+		[RDMA_REQUEST_STATE_DATA_TRANSFER_TO_CONTROLLER_PENDING] = "H2C_PENDING",
+		[RDMA_REQUEST_STATE_TRANSFERRING_HOST_TO_CONTROLLER] = "H2C",
+		[RDMA_REQUEST_STATE_READY_TO_EXECUTE] = "READY_TO_EXECUTE",
+		[RDMA_REQUEST_STATE_EXECUTING] = "EXECUTING",
+		[RDMA_REQUEST_STATE_EXECUTED] = "EXECUTED",
+		[RDMA_REQUEST_STATE_DATA_TRANSFER_TO_HOST_PENDING] = "C2H_PENDING",
+		[RDMA_REQUEST_STATE_READY_TO_COMPLETE_PENDING] = "SEND_PENDING",
+		[RDMA_REQUEST_STATE_READY_TO_COMPLETE] = "READY_TO_COMPLETE",
+		[RDMA_REQUEST_STATE_TRANSFERRING_CONTROLLER_TO_HOST] = "C2H",
+		[RDMA_REQUEST_STATE_COMPLETING] = "COMPLETING",
+		[RDMA_REQUEST_STATE_COMPLETED] = "COMPLETED",
+	};
+
+	if (state < SPDK_COUNTOF(names) && names[state] != NULL) {
+		return names[state];
+	}
+	return "UNKNOWN";
+}
+
+/* Requests that have already been in flight for this long are logged. The
+ * initiator timeout that surfaces as host sc 0x6 is 15s, so this fires at the
+ * same horizon without adding work to the completion path. */
+#define NVMF_RDMA_STALL_LOG_SEC 15
+
+static void
+nvmf_rdma_log_qpair_stalls(struct spdk_nvmf_rdma_qpair *rqpair, uint64_t now, uint64_t hz)
+{
+	struct spdk_nvmf_rdma_request *oldest = NULL;
+	uint32_t counts[RDMA_REQUEST_NUM_STATES] = {};
+	uint32_t stalled = 0;
+	uint32_t i, max;
+	uint64_t oldest_age = 0;
+	uint64_t threshold = NVMF_RDMA_STALL_LOG_SEC * hz;
+	uint16_t cid = 0, cntlid = 0;
+	uint8_t opc = 0;
+	uint32_t nsid = 0, cdw10 = 0, cdw11 = 0, cdw12 = 0;
+
+	if (rqpair->resources == NULL) {
+		return;
+	}
+
+	/* Idle qpairs have nothing that can be holding an initiator request. */
+	if (rqpair->qpair.queue_depth == 0 &&
+	    rqpair->current_read_depth == 0 &&
+	    rqpair->current_send_depth == 0 &&
+	    STAILQ_EMPTY(&rqpair->pending_iobuf_queue) &&
+	    STAILQ_EMPTY(&rqpair->pending_rdma_read_queue) &&
+	    STAILQ_EMPTY(&rqpair->pending_rdma_write_queue) &&
+	    STAILQ_EMPTY(&rqpair->pending_rdma_send_queue)) {
+		return;
+	}
+
+	max = rqpair->srq == NULL ? rqpair->max_queue_depth : rqpair->poller->max_srq_depth;
+	for (i = 0; i < max; i++) {
+		struct spdk_nvmf_rdma_request *rdma_req = &rqpair->resources->reqs[i];
+		uint64_t age;
+
+		if (rdma_req->state == RDMA_REQUEST_STATE_FREE ||
+		    rdma_req->state >= RDMA_REQUEST_NUM_STATES) {
+			continue;
+		}
+		if (rqpair->srq != NULL && rdma_req->req.qpair != &rqpair->qpair) {
+			continue;
+		}
+		if (rdma_req->receive_tsc == 0 || now < rdma_req->receive_tsc) {
+			continue;
+		}
+		age = now - rdma_req->receive_tsc;
+		if (age < threshold) {
+			continue;
+		}
+		stalled++;
+		counts[rdma_req->state]++;
+		if (age > oldest_age) {
+			oldest = rdma_req;
+			oldest_age = age;
+		}
+	}
+
+	if (stalled == 0 || oldest == NULL) {
+		return;
+	}
+	if (rqpair->qpair.ctrlr != NULL) {
+		cntlid = rqpair->qpair.ctrlr->cntlid;
+	}
+	if (oldest->req.cmd != NULL) {
+		cid = oldest->req.cmd->nvme_cmd.cid;
+		opc = oldest->req.cmd->nvme_cmd.opc;
+		nsid = oldest->req.cmd->nvme_cmd.nsid;
+		cdw10 = oldest->req.cmd->nvme_cmd.cdw10;
+		cdw11 = oldest->req.cmd->nvme_cmd.cdw11;
+		cdw12 = oldest->req.cmd->nvme_cmd.cdw12;
+	}
+
+	SPDK_ERRLOG("rdma stall qid %u cntlid %u qp_num %u cid %u opc 0x%x nsid %u "
+		    "cdw10 0x%x cdw11 0x%x cdw12 0x%x state %s age_ms %"PRIu64
+		    " stalled %u need_buffer %u h2c_pending %u h2c %u executing %u"
+		    " c2h_pending %u c2h %u send_pending %u completing %u"
+		    " read_depth %u/%u send_depth %u/%u\n",
+		    rqpair->qpair.qid, cntlid, rqpair->qp_num, cid, opc, nsid,
+		    cdw10, cdw11, cdw12,
+		    nvmf_rdma_request_state_name(oldest->state),
+		    oldest_age * 1000 / hz, stalled,
+		    counts[RDMA_REQUEST_STATE_NEED_BUFFER],
+		    counts[RDMA_REQUEST_STATE_DATA_TRANSFER_TO_CONTROLLER_PENDING],
+		    counts[RDMA_REQUEST_STATE_TRANSFERRING_HOST_TO_CONTROLLER],
+		    counts[RDMA_REQUEST_STATE_EXECUTING],
+		    counts[RDMA_REQUEST_STATE_DATA_TRANSFER_TO_HOST_PENDING],
+		    counts[RDMA_REQUEST_STATE_TRANSFERRING_CONTROLLER_TO_HOST],
+		    counts[RDMA_REQUEST_STATE_READY_TO_COMPLETE_PENDING],
+		    counts[RDMA_REQUEST_STATE_COMPLETING],
+		    rqpair->current_read_depth, rqpair->max_read_depth,
+		    rqpair->current_send_depth, rqpair->max_send_depth);
+}
+
+static void
+nvmf_rdma_check_stalled_requests(struct spdk_nvmf_rdma_poller *rpoller, uint64_t now)
+{
+	static __thread uint64_t last_check;
+	uint64_t hz = spdk_get_ticks_hz();
+	struct spdk_nvmf_rdma_qpair *rqpair;
+
+	if (hz == 0) {
+		return;
+	}
+	/* One compare on the poll path. The request walk runs at most once a second. */
+	if (last_check != 0 && now - last_check < hz) {
+		return;
+	}
+	last_check = now;
+
+	RB_FOREACH(rqpair, qpairs_tree, &rpoller->qpairs) {
+		nvmf_rdma_log_qpair_stalls(rqpair, now, hz);
+	}
+}
+
 static int
 nvmf_rdma_poller_poll(struct spdk_nvmf_rdma_transport *rtransport,
 		      struct spdk_nvmf_rdma_poller *rpoller)
@@ -5053,6 +5198,8 @@ nvmf_rdma_poller_poll(struct spdk_nvmf_rdma_transport *rtransport,
 	}
 
 	nvmf_rdma_poller_process_pending_qpairs(rtransport, rpoller);
+
+	nvmf_rdma_check_stalled_requests(rpoller, poll_tsc);
 
 	if (spdk_unlikely(error == true)) {
 		return -1;
