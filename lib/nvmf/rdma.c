@@ -441,6 +441,10 @@ struct spdk_nvmf_rdma_poller {
 	struct spdk_nvmf_rdma_resources		*resources;
 	struct spdk_nvmf_rdma_poller_stat	stat;
 
+	/* Per poller: one reactor polls every device back to back. */
+	uint64_t				stall_check_tsc;
+	uint64_t				poll_alive_tsc;
+
 	spdk_poller_destroy_cb			destroy_cb;
 	void					*destroy_cb_ctx;
 
@@ -5005,22 +5009,52 @@ nvmf_rdma_log_qpair_stalls(struct spdk_nvmf_rdma_qpair *rqpair, uint64_t now, ui
 static void
 nvmf_rdma_check_stalled_requests(struct spdk_nvmf_rdma_poller *rpoller, uint64_t now)
 {
-	static __thread uint64_t last_check;
 	uint64_t hz = spdk_get_ticks_hz();
 	struct spdk_nvmf_rdma_qpair *rqpair;
+	struct spdk_thread *thread;
+	uint32_t qpairs;
+	bool log_alive;
+	const char *devname;
 
 	if (hz == 0) {
 		return;
 	}
-	/* One compare on the poll path. The request walk runs at most once a second. */
-	if (last_check != 0 && now - last_check < hz) {
+	/* One compare on the poll path. The request walk runs at most once a second.
+	 * The stamp lives on the poller: a thread-local stamp lets the first device
+	 * suppress every later device polled in the same reactor call. */
+	if (rpoller->stall_check_tsc != 0 && now - rpoller->stall_check_tsc < hz) {
 		return;
 	}
-	last_check = now;
+	rpoller->stall_check_tsc = now;
+
+	qpairs = 0;
+	devname = "unknown";
+	log_alive = rpoller->poll_alive_tsc == 0 ||
+		    now - rpoller->poll_alive_tsc >= (uint64_t)NVMF_RDMA_STALL_LOG_SEC * hz;
 
 	RB_FOREACH(rqpair, qpairs_tree, &rpoller->qpairs) {
+		qpairs++;
 		nvmf_rdma_log_qpair_stalls(rqpair, now, hz);
 	}
+
+	if (!log_alive) {
+		return;
+	}
+	rpoller->poll_alive_tsc = now;
+	if (rpoller->device != NULL && rpoller->device->context != NULL &&
+	    rpoller->device->context->device != NULL) {
+		devname = ibv_get_device_name(rpoller->device->context->device);
+		if (devname == NULL) {
+			devname = "unknown";
+		}
+	}
+	thread = spdk_get_thread();
+	/* Same 15s horizon as the stall log, one line per poller. polls moving
+	 * between lines shows this CQ is still being polled. A write this rare
+	 * does not move a 15s timeout. */
+	SPDK_NOTICELOG("rdma poll alive thread %s dev %s poller %p polls %" PRIu64 " qpairs %u\n",
+		       thread != NULL ? spdk_thread_get_name(thread) : "none",
+		       devname, rpoller, rpoller->stat.polls, qpairs);
 }
 
 static int
