@@ -4910,10 +4910,13 @@ nvmf_rdma_request_state_name(uint8_t state)
 	return "UNKNOWN";
 }
 
-/* Requests that have already been in flight for this long are logged. The
- * initiator timeout that surfaces as host sc 0x6 is 15s, so this fires at the
- * same horizon without adding work to the completion path. */
-#define NVMF_RDMA_STALL_LOG_SEC 15
+/* Requests in flight this long are logged. The initiator resets at 15s, and
+ * this scan runs once a second, so a 15s threshold races that reset and the
+ * qpair is gone before the next scan. 10s still adds nothing to the
+ * completion path. */
+#define NVMF_RDMA_STALL_LOG_SEC 10
+/* Poll-alive is rarer than the stall scan and stays on the 15s timeout horizon. */
+#define NVMF_RDMA_POLL_ALIVE_LOG_SEC 15
 
 static void
 nvmf_rdma_log_qpair_stalls(struct spdk_nvmf_rdma_qpair *rqpair, uint64_t now, uint64_t hz)
@@ -5030,7 +5033,7 @@ nvmf_rdma_check_stalled_requests(struct spdk_nvmf_rdma_poller *rpoller, uint64_t
 	qpairs = 0;
 	devname = "unknown";
 	log_alive = rpoller->poll_alive_tsc == 0 ||
-		    now - rpoller->poll_alive_tsc >= (uint64_t)NVMF_RDMA_STALL_LOG_SEC * hz;
+		    now - rpoller->poll_alive_tsc >= (uint64_t)NVMF_RDMA_POLL_ALIVE_LOG_SEC * hz;
 
 	RB_FOREACH(rqpair, qpairs_tree, &rpoller->qpairs) {
 		qpairs++;
